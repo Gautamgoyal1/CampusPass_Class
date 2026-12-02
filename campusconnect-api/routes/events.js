@@ -1,5 +1,4 @@
 import { Router } from 'express';
-import { pool } from '../db/pool.js';
 import validateEvent from '../middleware/validateEvent.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 
@@ -27,8 +26,8 @@ function parseId(req, res, next) {
     next();
 }
 
-async function findEvent(id) {
-    const result = await pool.query(
+async function findEvent(db, id) {
+    const result = await db.query(
         `${SELECT_EVENTS} WHERE e.id = $1 GROUP BY e.id`,
         [id]
     );
@@ -56,7 +55,7 @@ router.get('/', async (req, res) => {
         ? `WHERE ${conditions.join(' AND ')}`
         : '';
 
-    const result = await pool.query(
+    const result = await req.db.query(
         `${SELECT_EVENTS} ${where} GROUP BY e.id ORDER BY e.id`,
         values
     );
@@ -66,7 +65,7 @@ router.get('/', async (req, res) => {
 
 // GET /events/:id (public)
 router.get('/:id', parseId, async (req, res) => {
-    const event = await findEvent(req.eventId);
+    const event = await findEvent(req.db, req.eventId);
 
     if (!event) {
         return res.status(404).json({ error: 'Event not found' });
@@ -84,10 +83,11 @@ router.post(
     async (req, res) => {
         const { title, club, category, date, seats } = req.body;
 
-        const inserted = await pool.query(
+        const inserted = await req.db.query(
             `INSERT INTO events (title, club, category, event_date, seats)
              VALUES ($1, $2, $3, $4, $5)
-             RETURNING id`,
+             RETURNING id, title, club, category, to_char(event_date, 'YYYY-MM-DD') AS date,
+                       seats, 0::int AS registered`,
             [
                 title.trim(),
                 club.trim(),
@@ -97,9 +97,7 @@ router.post(
             ]
         );
 
-        const created = await findEvent(inserted.rows[0].id);
-
-        res.status(201).json(created);
+        res.status(201).json(inserted.rows[0]);
     }
 );
 
@@ -113,14 +111,16 @@ router.put(
     async (req, res) => {
         const { title, club, category, date, seats } = req.body;
 
-        const updated = await pool.query(
+        const updated = await req.db.query(
             `UPDATE events
              SET title = $1,
                  club = $2,
                  category = $3,
                  event_date = $4,
                  seats = $5
-             WHERE id = $6`,
+             WHERE id = $6
+             RETURNING id, title, club, category, to_char(event_date, 'YYYY-MM-DD') AS date,
+                       seats, (SELECT COUNT(*)::int FROM rsvps WHERE event_id = events.id) AS registered`,
             [
                 title.trim(),
                 club.trim(),
@@ -137,7 +137,7 @@ router.put(
             });
         }
 
-        res.json(await findEvent(req.eventId));
+        res.json(updated.rows[0]);
     }
 );
 
@@ -148,7 +148,7 @@ router.delete(
     requireRole('admin'),
     parseId,
     async (req, res) => {
-        const result = await pool.query(
+        const result = await req.db.query(
             'DELETE FROM events WHERE id = $1',
             [req.eventId]
         );
@@ -169,36 +169,42 @@ router.post(
     requireAuth,
     parseId,
     async (req, res) => {
-        const event = await findEvent(req.eventId);
-
-        if (!event) {
-            return res.status(404).json({
-                error: 'Event not found'
-            });
-        }
-
-        if (event.registered >= event.seats) {
-            return res.status(409).json({
-                error: 'Event is full'
-            });
-        }
-
+        const client = await req.db.connect();
         try {
-            await pool.query(
-                'INSERT INTO rsvps (user_id, event_id) VALUES ($1, $2)',
-                [req.user.id, req.eventId]
+            await client.query('BEGIN');
+            // Serialize reservations for this event. The count runs in the next
+            // statement, so it sees reservations committed while the lock waited.
+            const locked = await client.query(
+                `SELECT id, title, club, category, to_char(event_date, 'YYYY-MM-DD') AS date, seats
+                 FROM events WHERE id = $1 FOR UPDATE`, [req.eventId]
             );
-        } catch (err) {
-            if (err.code === '23505') {
-                return res.status(409).json({
-                    error: 'You have already registered for this event'
-                });
+            if (!locked.rowCount) {
+                await client.query('ROLLBACK');
+                return res.status(404).json({ error: 'Event not found' });
             }
-
-            throw err;
+            const event = locked.rows[0];
+            const result = await client.query(
+                `WITH current_count AS (
+                    SELECT COUNT(*)::int AS registered FROM rsvps WHERE event_id = $2
+                 ), inserted AS (
+                    INSERT INTO rsvps (user_id, event_id)
+                    SELECT $1, $2 FROM current_count WHERE registered < $3
+                    ON CONFLICT (user_id, event_id) DO NOTHING RETURNING id
+                 )
+                 SELECT registered, EXISTS (SELECT 1 FROM inserted) AS inserted FROM current_count`,
+                [req.user.id, req.eventId, event.seats]
+            );
+            const { registered, inserted } = result.rows[0];
+            await client.query('COMMIT');
+            if (!inserted) return res.status(409).json({ error: registered >= event.seats
+                ? 'Event is full' : 'You have already registered for this event' });
+            res.json({ ...event, registered: registered + 1 });
+        } catch (error) {
+            try { await client.query('ROLLBACK'); } catch { /* Connection may have closed. */ }
+            throw error;
+        } finally {
+            client.release();
         }
-
-        res.json(await findEvent(req.eventId));
     }
 );
 
@@ -208,8 +214,15 @@ router.delete(
     requireAuth,
     parseId,
     async (req, res) => {
-        const result = await pool.query(
-            'DELETE FROM rsvps WHERE user_id = $1 AND event_id = $2',
+        const result = await req.db.query(
+            `WITH removed AS (
+                DELETE FROM rsvps WHERE user_id = $1 AND event_id = $2 RETURNING event_id
+             )
+             SELECT e.id, e.title, e.club, e.category, to_char(e.event_date, 'YYYY-MM-DD') AS date,
+                    e.seats, COUNT(r.id)::int - 1 AS registered
+             FROM events e LEFT JOIN rsvps r ON r.event_id = e.id
+             WHERE e.id = $2 AND EXISTS (SELECT 1 FROM removed)
+             GROUP BY e.id`,
             [req.user.id, req.eventId]
         );
 
@@ -219,7 +232,7 @@ router.delete(
             });
         }
 
-        res.json(await findEvent(req.eventId));
+        res.json(result.rows[0]);
     }
 );
 

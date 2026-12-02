@@ -1,5 +1,4 @@
 import { Router } from 'express';
-import { pool } from '../db/pool.js';
 import { requireAuth, requireRole } from '../middleware/auth.js';
 
 const router = Router();
@@ -10,7 +9,7 @@ router.get(
     requireAuth,
     requireRole('admin'),
     async (req, res) => {
-        const result = await pool.query(
+        const result = await req.db.query(
             'SELECT id, name, email, role FROM users ORDER BY id'
         );
 
@@ -20,7 +19,7 @@ router.get(
 
 // GET /users/me/rsvps (events the logged-in user has RSVPed to)
 router.get('/me/rsvps', requireAuth, async (req, res) => {
-    const result = await pool.query(
+    const result = await req.db.query(
         `SELECT e.id, e.title, e.club, e.category,
                 to_char(e.event_date, 'YYYY-MM-DD') AS date,
                 e.seats

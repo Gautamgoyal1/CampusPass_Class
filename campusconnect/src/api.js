@@ -1,48 +1,40 @@
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:3001';
+import { ApiError, createReadCache, fetchJson } from './lib/http';
+
+const API_URL = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
+const ML_URL = (import.meta.env.VITE_ML_URL || '').replace(/\/+$/, '');
 const TOKEN_KEY = 'campus_token';
+const reads = createReadCache();
+
+export function invalidateReads() { reads.clear(); }
 
 export function getToken() {
     return localStorage.getItem(TOKEN_KEY);
 }
 
 export function saveToken(token) {
+    invalidateReads();
     localStorage.setItem(TOKEN_KEY, token);
 }
 
 export function clearToken() {
+    invalidateReads();
     localStorage.removeItem(TOKEN_KEY);
 }
 
-async function request(path, options = {}) {
+async function request(path, options = {}, authenticate = true) {
+    if (!API_URL) throw new ApiError('The API connection is not configured. Set VITE_API_URL.');
     const token = getToken();
     const headers = { ...(options.headers || {}) };
 
-    if (token) {
+    if (authenticate && token) {
         headers.Authorization = `Bearer ${token}`;
     }
 
-    const res = await fetch(`${API_URL}${path}`, {
+    return fetchJson(`${API_URL}${path}`, {
         ...options,
         headers
     });
 
-    if (!res.ok) {
-        let message = `Request failed with status ${res.status}`;
-
-        try {
-            const body = await res.json();
-
-            if (body.error) {
-                message = body.error;
-            }
-        } catch {
-            // The body was not JSON, keep the default message
-        }
-
-        throw new Error(message);
-    }
-
-    return res.json();
 }
 
 function sendJson(method, body) {
@@ -56,32 +48,42 @@ function sendJson(method, body) {
 }
 
 // Events
-export const getEvents = () => request('/events');
+export const getEvents = () => reads.read('events', () => request('/events', {}, false), 30000);
 
-export const getEvent = (id) => request(`/events/${id}`);
+export const getEvent = (id) => reads.read(`event:${id}`, () => request(`/events/${id}`, {}, false));
+
+async function mutate(path, options) {
+    invalidateReads();
+    try { return await request(path, options); }
+    finally { invalidateReads(); }
+}
 
 export const createEvent = (event) =>
-    request('/events', sendJson('POST', event));
+    mutate('/events', sendJson('POST', event));
 
 export const deleteEvent = (id) =>
-    request(`/events/${id}`, { method: 'DELETE' });
+    mutate(`/events/${id}`, { method: 'DELETE' });
 
 // RSVPs
 export const rsvpEvent = (id) =>
-    request(`/events/${id}/rsvp`, { method: 'POST' });
+    mutate(`/events/${id}/rsvp`, { method: 'POST' });
 
 export const cancelRsvp = (id) =>
-    request(`/events/${id}/rsvp`, { method: 'DELETE' });
+    mutate(`/events/${id}/rsvp`, { method: 'DELETE' });
 
 export const getMyRsvps = () =>
-    request('/users/me/rsvps');
+    reads.read(`rsvps:${getToken()}`, () => request('/users/me/rsvps'));
 
 // Auth
 export const registerUser = (data) =>
-    request('/auth/register', sendJson('POST', data));
+    request('/auth/register', sendJson('POST', data), false);
 
 export const loginUser = (data) =>
-    request('/auth/login', sendJson('POST', data));
+    request('/auth/login', sendJson('POST', data), false);
 
-export const getMe = () =>
-    request('/auth/me');
+export const getMe = () => reads.read(`me:${getToken()}`, () => request('/auth/me'));
+
+export function predictPlacement(features, signal) {
+    if (!ML_URL) return Promise.reject(new ApiError('The prediction service is not configured. Set VITE_ML_URL.'));
+    return fetchJson(`${ML_URL}/predict`, { ...sendJson('POST', features), signal });
+}

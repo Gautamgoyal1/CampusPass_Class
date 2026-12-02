@@ -155,3 +155,26 @@ def test_browser_origin_is_allowed(client):
     })
     assert response.status_code == 200
     assert response.headers['access-control-allow-origin'] == 'http://localhost:5173'
+
+
+def test_unknown_browser_origin_is_not_allowed(client):
+    response = client.options('/predict', headers={
+        'Origin': 'https://untrusted.example', 'Access-Control-Request-Method': 'POST',
+    })
+    assert response.status_code == 400
+    assert 'access-control-allow-origin' not in response.headers
+
+
+def test_prediction_exposes_request_timing(client):
+    response = client.post('/predict', json=GOOD)
+    assert response.status_code == 200
+    assert response.headers['server-timing'].startswith('app;dur=')
+
+
+def test_prediction_log_failure_is_actionable(client, monkeypatch):
+    def unavailable(*args):
+        raise OSError('disk unavailable')
+    monkeypatch.setattr(main, 'log_predictions', unavailable)
+    response = client.post('/predict', json=GOOD)
+    assert response.status_code == 503
+    assert 'temporarily unavailable' in response.json()['detail']

@@ -27,3 +27,5 @@ CREATE TABLE rsvps (
   created_at TIMESTAMP NOT NULL DEFAULT NOW(),
   UNIQUE (user_id, event_id)
 );
+
+CREATE INDEX IF NOT EXISTS rsvps_event_id_idx ON rsvps (event_id);

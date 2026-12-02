@@ -22,6 +22,7 @@ try {
   }
 } catch (err) {
   console.error('SQL error:', err.message);
+  process.exitCode = 1;
 } finally {
   await pool.end();
 }

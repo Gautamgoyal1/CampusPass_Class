@@ -1,7 +1,6 @@
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import { pool } from '../db/pool.js';
 import { requireAuth } from '../middleware/auth.js';
 
 const router = Router();
@@ -42,7 +41,7 @@ router.post('/register', async (req, res) => {
     const passwordHash = await bcrypt.hash(password, 10);
 
     try {
-        const result = await pool.query(
+        const result = await req.db.query(
             `INSERT INTO users (name, email, password_hash)
              VALUES ($1, $2, $3)
              RETURNING id, name, email, role`,
@@ -80,7 +79,7 @@ router.post('/login', async (req, res) => {
         });
     }
 
-    const result = await pool.query(
+    const result = await req.db.query(
         'SELECT id, name, email, role, password_hash FROM users WHERE email = $1',
         [email.trim().toLowerCase()]
     );
@@ -113,7 +112,7 @@ router.post('/login', async (req, res) => {
 
 // GET /auth/me (needs a valid token)
 router.get('/me', requireAuth, async (req, res) => {
-    const result = await pool.query(
+    const result = await req.db.query(
         'SELECT id, name, email, role FROM users WHERE id = $1',
         [req.user.id]
     );
